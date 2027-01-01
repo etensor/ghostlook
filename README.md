@@ -31,6 +31,13 @@ systemctl --user restart app-com.mitchellh.ghostty.service
 
 The picker works right away: run `ghostlook`.
 
+## One window or all of them
+
+- **Appearance › New Window with Theme…** opens a separate window with its own theme, so you can have a red Ghostty next to a blue one. Its tabs and splits share the theme, no other window changes, and the theme is gone when you close it. From a shell: `ghostlook new Dracula`.
+- **Appearance › Themes…** changes every open window, and keeps the theme until you pick another or press `Ctrl+R`. Inside a themed window it changes only that one.
+
+Neither writes to your config file. The top line of the picker says which windows you are changing.
+
 ## The picker
 
 | Key | Does |
@@ -45,11 +52,13 @@ The picker works right away: run `ghostlook`.
 
 For scripts: `ghostlook set "Rose Pine"` and `ghostlook reset`.
 
-If you have [ghostfx](https://github.com/etensor/ghostfx) or [afterglow](https://github.com/etensor/afterglow), the menu gets **Shaders…** and **Reactive Shaders…** too.
+If you have [ghostfx](https://github.com/etensor/ghostfx) or [afterglow](https://github.com/etensor/afterglow), the menu gets **Shaders…** and **Reactive Shaders…** too. They only open those programs, which do edit the `custom-shader` lines in your config.
 
 ## How it works
 
-Ghostty's menus are GTK interface files stored inside its program file, and GLib can swap such files at startup (`G_RESOURCE_OVERLAYS`). Each time Ghostty's systemd service starts, ghostlook takes the menus from the Ghostty you have installed, adds one submenu and hands them back. If an update changes them too much to recognize, Ghostty simply shows its normal menus.
+Ghostty's menus are GTK interface files stored inside its program file, and GLib can swap such files at startup (`G_RESOURCE_OVERLAYS`). Each time Ghostty's systemd service starts, ghostlook takes the menus from the Ghostty you have installed, adds one submenu and hands them back. A themed window is a second Ghostty process that reads your config plus one small temporary file.
+
+If an update changes the menus too much to recognize, Ghostty simply shows its normal menus.
 
 The menu needs Ghostty to be started by its systemd user service, which is how desktop launchers start it on most distributions. If yours doesn't, the picker still works.
 

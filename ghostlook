@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """ghostlook: theme control inside Ghostty's own menus (Linux/GTK).
 
+  ghostlook new [NAME]  open a separate window with its own theme
   ghostlook             pick a theme, live, in every open window
   ghostlook set NAME    apply a theme
   ghostlook reset       go back to what your config says
+                        (inside a `new` window, these three change only that window)
   ghostlook install     add the Appearance menu to Ghostty
   ghostlook uninstall   remove it
   ghostlook build       regenerate the menu (Ghostty's service does this on start)
 """
-import json, os, re, select, shutil, signal, subprocess, sys, termios, time, tty
+import json, os, pwd, re, select, shutil, signal, subprocess, sys, termios, time, tty
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -30,6 +32,10 @@ DROPIN = CONF / f"systemd/user/{UNIT}.d/ghostlook.conf"
 RES = "/com/mitchellh/ghostty"
 SELF = Path(__file__).resolve()
 LINK = HOME / ".local/bin/ghostlook"
+# Themed windows are separate Ghostty processes. Each has a look file of its own,
+# named after its pid, and tells its shells where it is through this variable.
+WINDOWS = Path(os.environ.get("XDG_RUNTIME_DIR") or DATA) / "ghostlook"
+WINDOW_VAR = "GHOSTLOOK_WINDOW"
 COLOR_KEYS = ("background", "foreground", "cursor-color", "cursor-text",
               "selection-background", "selection-foreground")
 
@@ -149,6 +155,23 @@ def files(look, paths):
     return render(look, paths), style(look, paths)
 
 
+def is_ghostty(pid):
+    try:
+        return Path(f"/proc/{pid}/comm").read_text().strip() == "ghostty"
+    except OSError:
+        return False
+
+
+def reload():
+    if LOOK.parent == WINDOWS:
+        if is_ghostty(LOOK.stem):  # the signal would kill anything else
+            os.kill(int(LOOK.stem), signal.SIGUSR2)
+        return
+    subprocess.run(["gdbus", "call", "--session", "--dest", "com.mitchellh.ghostty",
+                    "--object-path", RES, "--method", "org.gtk.Actions.Activate",
+                    "reload-config", "[]", "{}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def write(text, css):
     LOOK.parent.mkdir(parents=True, exist_ok=True)
     for path, body in ((CSS, css), (LOOK, text)):
@@ -158,20 +181,116 @@ def write(text, css):
             tmp = path.with_suffix(".tmp")
             tmp.write_text(body)
             tmp.replace(path)
-    subprocess.run(["gdbus", "call", "--session", "--dest", "com.mitchellh.ghostty",
-                    "--object-path", RES, "--method", "org.gtk.Actions.Activate",
-                    "reload-config", "[]", "{}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    reload()
+
+
+# --- themed windows -------------------------------------------------------
+
+def use_window(look):
+    """Point everything that reads or writes a look at one window's own file."""
+    global LOOK, CSS
+    LOOK, CSS = Path(look), Path(look).with_suffix(".css")
+
+
+def window_args(look, pick_first):
+    args = ["ghostty", "--gtk-single-instance=false", "--initial-window=true",
+            "--quit-after-last-window-closed=true", f"--config-file=?{look}", f"--env={WINDOW_VAR}={look}"]
+    # Global shortcuts (a quick terminal, say) belong to the main Ghostty.
+    conf = main_config()
+    for m in re.finditer(r"^\s*keybind\s*=\s*(?:\w+:)*?global:(?:\w+:)*([^=\s]+)=", conf.read_text() if conf.exists() else "", re.M):
+        args.append(f"--keybind={m[1]}=unbind")
+    return args + (["-e", str(SELF), "first"] if pick_first else [])
+
+
+def new(name=None):
+    """Start a separate Ghostty. Your config and your other windows are only read."""
+    paths = themes() if name else {}
+    if name and name not in paths:
+        sys.exit(f"ghostlook: no theme called {name!r}; see `ghostty +list-themes`")
+    WINDOWS.mkdir(parents=True, exist_ok=True)
+    for old in WINDOWS.iterdir():
+        if not is_ghostty(old.stem):
+            old.unlink(missing_ok=True)
+    # The pipe closes on exec: wait for it, or closing the window this runs in
+    # could take the new one along.
+    r, w = os.pipe()
+    if os.fork():
+        os.close(w)
+        error = os.read(r, 1024).decode()
+        if error:
+            sys.exit(f"ghostlook: {error}")
+        return
+    try:
+        os.setsid()
+        use_window(WINDOWS / f"{os.getpid()}.ghostty")  # exec keeps the pid
+        if name:
+            write(*files({"theme": name, "colors": True, "opacity": None}, paths))
+        if (DATA / "ui").exists():
+            os.environ["G_RESOURCE_OVERLAYS"] = f"{RES}/ui={DATA}/ui"
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        os.execvp("ghostty", window_args(LOOK, not name))
+    except BaseException as e:
+        os.write(w, (str(e) or "could not open the window").encode())
+    os._exit(1)
+
+
+def login_shell():
+    return os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell or "/bin/sh"
+
+
+def first():
+    """What a new themed window runs: the picker, then your shell."""
+    if not pick():
+        return  # esc: the window closes
+    shell, res = login_shell(), os.environ.get("GHOSTTY_RESOURCES_DIR")
+    # Ghostty only sets up shell integration for shells it starts itself.
+    if res and Path(shell).name == "zsh":
+        if "ZDOTDIR" in os.environ:
+            os.environ["GHOSTTY_ZSH_ZDOTDIR"] = os.environ["ZDOTDIR"]
+        os.environ["ZDOTDIR"] = f"{res}/shell-integration/zsh"
+    elif res and Path(shell).name == "fish":
+        os.environ["GHOSTTY_SHELL_INTEGRATION_XDG_DIR"] = f"{res}/shell-integration"
+        os.environ["XDG_DATA_DIRS"] = f"{res}/shell-integration:" + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share")
+    os.execvp(shell, [shell])
+
+
+def shell_path():
+    """PATH as your own shell sets it up, or None.
+
+    Menu entries inherit the desktop session's PATH, which misses whatever
+    .zshrc or .bashrc add: bun, nvm, cargo..."""
+    mark = "ghostlook-path"
+    try:
+        out = subprocess.run([login_shell(), "-lic", f"echo {mark}; printenv PATH"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+                             timeout=10, start_new_session=True).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = out.partition(mark + "\n")[2].splitlines()
+    return lines[0] if lines else None
+
+
+def run(tool):
+    """Run another program from the menu as if you had typed its name."""
+    path = shell_path()
+    if path:
+        os.environ["PATH"] = path
+    exe = shutil.which(tool) or shutil.which(tool, path=str(HOME / ".local/bin"))
+    if not exe:
+        sys.exit(f"ghostlook: {tool} is not installed")
+    os.execv(exe, [exe])
 
 
 # --- menu -----------------------------------------------------------------
 
 def menu_items():
-    run = lambda *a: ["-e", *map(str, a)]
-    items = [("Themes…", run(SELF))]
+    me = lambda *a: ["-e", str(SELF), *a]
+    items = [("New Window with Theme…", me("new")), ("Themes…", me())]
     for label, tool in (("Shaders…", "ghostfx"), ("Reactive Shaders…", "afterglow")):
-        path = shutil.which(tool) or shutil.which(tool, path=str(HOME / ".local/bin"))
-        if path:
-            items.append((label, run(path)))
+        if shutil.which(tool) or shutil.which(tool, path=str(HOME / ".local/bin")):
+            items.append((label, me("run", tool)))
     return items
 
 
@@ -290,6 +409,7 @@ SHOW = ("all", "dark", "light", "favorites")
 
 
 def pick():
+    """True if the user kept the look, False if they cancelled."""
     paths = themes()
     if not paths:
         sys.exit("ghostlook: `ghostty +list-themes` returned nothing")
@@ -298,6 +418,7 @@ def pick():
     before = snapshot()
     look, shown, touched = load_look(), before, False
     base = float(read_keys(main_config()).get("background-opacity") or 1)
+    scope = "this window only" if LOOK.parent == WINDOWS else "all windows"
     query, show, due, keep = "", 0, None, False
 
     def matches():
@@ -315,7 +436,7 @@ def pick():
         top = max(0, min(cur - body // 2, len(rows) - body))
         op = look["opacity"] if look["opacity"] is not None else base
         out = ["\x1b[?2026h\x1b[H",
-               f" \x1b[1mghostlook\x1b[0m  {look['theme'] or 'your config'}\x1b[K\r\n",
+               f" \x1b[1mghostlook\x1b[0m  {look['theme'] or 'your config'}  \x1b[2m{scope}\x1b[0m\x1b[K\r\n",
                f" \x1b[2msearch\x1b[0m {query}\x1b[7m \x1b[0m  \x1b[2m{len(rows)} {SHOW[show]}\x1b[0m\x1b[K\r\n\x1b[K\r\n"]
         for i in range(top, top + body):
             if i < len(rows):
@@ -354,16 +475,16 @@ def pick():
                 continue
             data = os.read(fd, 1024).decode(errors="ignore")
             if not data:
-                return
+                return False
             for tok in re.findall(r"\x1b(?:\[[0-9;]*[A-Za-z~]|O[A-Z])|.", data, re.S):
                 key, changed = KEYS.get(tok), False
                 if key == "esc":
-                    return
+                    return False
                 if key == "enter":
                     if files(look, paths) != before or touched:
                         write(*files(look, paths))
                     keep = True
-                    return
+                    return True
                 if key in ("up", "down", "pgup", "pgdn") and rows:
                     step = {"up": -1, "down": 1, "pgup": -10, "pgdn": 10}[key]
                     cur = max(0, min(len(rows) - 1, cur + step)); look["theme"] = rows[cur]; changed = True
@@ -398,13 +519,17 @@ def pick():
 
 def main():
     cmd, *rest = sys.argv[1:] or ["pick"]
-    if cmd == "set" and rest:
+    if cmd in ("pick", "first", "set", "reset") and os.environ.get(WINDOW_VAR):
+        use_window(os.environ[WINDOW_VAR])
+    if cmd == "new": new(" ".join(rest) or None)
+    elif cmd == "run" and len(rest) == 1: run(rest[0])
+    elif cmd == "set" and rest:
         name, paths = " ".join(rest), themes()
         if name not in paths:
             sys.exit(f"ghostlook: no theme called {name!r}; see `ghostty +list-themes`")
         write(*files({**load_look(), "theme": name}, paths))
     elif cmd == "reset": write(None, None)
-    elif cmd in ("pick", "build", "install", "uninstall") and not rest: globals()[cmd]()
+    elif cmd in ("pick", "first", "build", "install", "uninstall") and not rest: globals()[cmd]()
     else:
         print(__doc__.strip()); sys.exit(0 if cmd in ("help", "-h", "--help") else 2)
 

@@ -6,7 +6,7 @@ from pathlib import Path
 
 HOME = Path(tempfile.mkdtemp(prefix="ghostlook-test-"))
 os.environ["HOME"] = str(HOME)
-for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "GHOSTLOOK_WINDOW"):
     os.environ.pop(var, None)
 os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent"  # no reloads
 sys.dont_write_bytecode = True
@@ -58,6 +58,50 @@ class Look(unittest.TestCase):
         self.assertEqual(g.snapshot(), (None, None))
         g.write(*before)
         self.assertEqual(g.snapshot(), before)
+
+    def test_themed_window_leaves_everything_else_alone(self):
+        g.write(*g.files({"theme": "T"}, self.paths))
+        shared = (g.LOOK, g.CSS)
+        before = [p.read_text() for p in (self.conf, *shared)]
+        try:
+            g.use_window(g.WINDOWS / "999999999.ghostty")
+            g.write(*g.files({"theme": "T", "opacity": .5}, self.paths))
+            self.assertIn("opacity = 0.50", g.LOOK.read_text())
+            self.assertIn(str(g.CSS), g.LOOK.read_text())
+            g.write(None, None)
+        finally:
+            g.LOOK, g.CSS = shared
+        self.assertEqual([p.read_text() for p in (self.conf, *shared)], before)
+
+    def test_reload_never_signals_a_process_that_is_not_ghostty(self):
+        other, shared = subprocess.Popen(["sleep", "30"]), (g.LOOK, g.CSS)
+        try:
+            g.use_window(g.WINDOWS / f"{other.pid}.ghostty")
+            g.reload()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                other.wait(.3)
+        finally:
+            g.LOOK, g.CSS = shared
+            other.kill(); other.wait()
+
+    def test_themed_window_gives_up_global_shortcuts(self):
+        self.conf.write_text("keybind = global:super+enter=toggle_quick_terminal\nkeybind = ctrl+t=new_tab\n")
+        args = g.window_args("/x", True)
+        self.assertEqual([a for a in args if "keybind" in a], ["--keybind=super+enter=unbind"])
+        self.assertEqual(args[-3:], ["-e", str(g.SELF), "first"])
+
+    def test_menu_tools_find_interpreters_only_the_shell_knows(self):
+        """A `#!/usr/bin/env bun` tool, with bun on the PATH only through .bashrc."""
+        hidden, bin_ = HOME / "hidden", HOME / ".local/bin"
+        for d in (hidden, bin_):
+            d.mkdir(parents=True, exist_ok=True)
+        for path, text in ((hidden / "fakebun", "#!/bin/sh\necho it ran\n"), (bin_ / "fakefx", "#!/usr/bin/env fakebun\n")):
+            path.write_text(text); path.chmod(0o755)
+        for rc in (".bashrc", ".bash_profile"):
+            (HOME / rc).write_text(f'echo noise\nexport PATH="{hidden}:$PATH"\n')
+        out = subprocess.run([sys.executable, str(g.SELF), "run", "fakefx"], capture_output=True, text=True,
+                             env={"HOME": str(HOME), "PATH": "/usr/bin:/bin", "SHELL": shutil.which("bash")})
+        self.assertEqual(out.stdout, "it ran\n", out.stderr)
 
     @unittest.skipUnless(have_ghostty, "needs ghostty")
     def test_install_twice_then_uninstall(self):
